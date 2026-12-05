@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NeuroFlight — Simulador Espacial</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#050510; color:#cfe0ff; font-family:'Segoe UI',system-ui,sans-serif; overflow:hidden; height:100vh; }
+  #viewport { position:fixed; inset:0; }
+  canvas { display:block; }
+  #hud { position:fixed; top:12px; left:12px; right:12px; display:flex; justify-content:space-between; z-index:5; pointer-events:none; }
+  .panel { background:rgba(8,12,28,0.75); border:1px solid rgba(100,160,255,0.35); border-radius:10px; padding:8px 14px; backdrop-filter:blur(6px); font-size:13px; letter-spacing:0.5px; }
+  .panel b { color:#7ec8ff; }
+  #console { position:fixed; bottom:12px; left:12px; right:12px; z-index:5; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .dest { background:rgba(8,12,28,0.8); border:1px solid rgba(100,160,255,0.4); color:#dfeaff; border-radius:8px; padding:8px 16px; cursor:pointer; font-size:13px; transition:all .2s; }
+  .dest:hover { background:rgba(40,80,160,0.6); border-color:#7ec8ff; }
+  .dest.active { background:rgba(60,120,220,0.7); border-color:#aaccff; box-shadow:0 0 12px rgba(100,180,255,0.5); }
+  #warpDial { width:140px; }
+  #hrvRing { position:fixed; top:70px; right:20px; width:54px; height:54px; border-radius:50%; border:3px solid #ff4444; z-index:5; cursor:pointer; transition:border-color .4s, box-shadow .4s; display:flex; align-items:center; justify-content:center; font-size:10px; color:#ff8888; }
+  #hrvRing.on { border-color:#44ff88; color:#88ffbb; box-shadow:0 0 18px rgba(68,255,136,0.6); animation:pulse 1.6s infinite; }
+  @keyframes pulse { 0%,100%{transform:scale(1)} 50%{transform:scale(1.08)} }
+  #help { position:fixed; bottom:70px; right:12px; z-index:5; font-size:11px; color:#6a7a9a; text-align:right; line-height:1.6; }
+  #joystickDot { position:fixed; bottom:90px; left:12px; width:60px; height:60px; border-radius:50%; border:2px dashed rgba(100,160,255,0.3); z-index:5; display:none; }
+</style>
+</head>
+<body>
+<div id="viewport"></div>
+<div id="hud">
+  <div class="panel">ALT <b id="alt">0</b> m · VEL <b id="vel">0</b> km/s · DIST <b id="dist">—</b></div>
+  <div class="panel">DESTINO <b id="destName">Ninguno</b> · WARP <b id="warpVal">1</b>x</div>
+</div>
+<div id="console">
+  <button class="dest" data-dest="saturn">Saturno</button>
+  <button class="dest" data-dest="sirius">Sirio</button>
+  <button class="dest" data-dest="alphacen">Alfa Centauri</button>
+  <button class="dest" data-dest="orion">Orión</button>
+  <button class="dest" data-dest="andromeda">Andrómeda</button>
+  <input type="range" id="warpDial" min="1" max="10" value="1">
+</div>
+<div id="hrvRing" title="Simular HRV (clic para activar)">HRV</div>
+<div id="joystickDot"></div>
+<div id="help">WASD/flechas orientar · Espacio warp · Joystick auto</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const SCENES = {
+  saturn:   { name:'Saturno',   ra:5.45, dec:23.42, dist:1.4e9 },
+  sirius:   { name:'Sirio',     ra:6.75, dec:-16.72, dist:8.6e13 },
+  alphacen: { name:'Alfa Centauri', ra:14.66, dec:-60.83, dist:4.1e13 },
+  orion:    { name:'Orión',     ra:5.58, dec:7.41, dist:1.3e16 },
+  andromeda:{ name:'Andrómeda', ra:0.71, dec:41.27, dist:2.5e19 }
+);
+let target = null, warp = 1, speed = 0, hrvOn = false, hrvT = 0;
+let yaw = 0, pitch = 0, keys = {};
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x050510, 0.00008);
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 1, 1e21);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+document.getElementById('viewport').appendChild(renderer.domElement);
+const ship = new THREE.Group();
+const body = new THREE.Mesh(new THREE.ConeGeometry(2,8,8), new THREE.MeshStandardMaterial({color:0x88aacc, metalness:0.8, roughness:0.3}));
+body.rotation.x = Math.PI/2;
+ship.add(body);
+const glow = new THREE.Mesh(new THREE.SphereGeometry(3,16,16), new THREE.MeshBasicMaterial({color:0x44aaff, transparent:true, opacity:0.25}));
+ship.add(glow);
+scene.add(ship);
+const sun = new THREE.Mesh(new THREE.SphereGeometry(40,32,32), new THREE.MeshBasicMaterial({color:0xffdd88}));
+sun.position.set(0,0,-500);
+scene.add(sun);
+const amb = new THREE.AmbientLight(0x334466);
+scene.add(amb);
+const starGeo = new THREE.BufferGeometry();
+const starPos = [];
+for(let i=0;i<8000;i++){
+  const r = 500 + Math.random()*4500;
+  const th = Math.random()*Math.PI*2, ph = Math.random()*Math.PI;
+  starPos.push(r*Math.sin(ph)*Math.cos(th), r*Math.cos(ph), r*Math.sin(ph)*Math.sin(th));
+}
+starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPos,3));
+scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({color:0xaaccff, size:2, sizeAttenuation:false})));
+const streakGeo = new THREE.BufferGeometry();
+const streakPos = new Float32Array(6000);
+streakGeo.setAttribute('position', new THREE.BufferAttribute(streakPos,3));
+const streaks = new THREE.LineSegments(streakGeo, new THREE.LineBasicMaterial({color:0x88ccff, transparent:true, opacity:0}));
+scene.add(streaks);
+camera.position.set(0,4,12);
+ship.add(camera);
+function setTarget(key){
+  document.querySelectorAll('.dest').forEach(b=>b.classList.remove('active'));
+  document.querySelector('[data-dest="'+key+'"]).classList.add('active);
+  target = SCENES[key];
+  document.getElementById('destName').textContent = target.name;
+  speed = 0;
+}
+document.querySelectorAll('.dest').forEach(b=>b.addEventListener('click',()=>setTarget(b.dataset.dest)));
+document.getElementById('warpDial').addEventListener('input',e=>{warp=+e.target.value; document.getElementById('warpVal').textContent=warp+'x';});
+document.getElementById('hrvRing').addEventListener('click',()=>{hrvOn=!hrvOn; document.getElementById('hrvRing').classList.toggle('on',hrvOn);});
+addEventListener('keydown',e=>keys[e.code]=true);
+addEventListener('keydown',e=>{if(e.code==='Space'){e.preventDefault(); if(target) speed = Math.max(speed, 2000*warp);}});
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth,innerHeight);});
+let pad = null;
+function pollPad(){
+  const pads = navigator.getGamepads?navigator.getGamepads():[];
+  for(const p of pads){ if(p&&p.connected){ pad=p; break; } }
+}
+setInterval(pollPad,1000);
+let t0 = performance.now();
+function animate(now){
+  requestAnimationFrame(animate);
+  const dt = Math.min((now-t0)/1000,0.05); t0 = now;
+  if(keys['KeyA']||keys['ArrowLeft']) yaw += 0.03;
+  if(keys['KeyD']||keys['ArrowRight']) yaw -= 0.03;
+  if(keys['KeyW']||keys['ArrowUp']) pitch = Math.min(pitch+0.02,1.2);
+  if(keys['KeyS']||keys['ArrowDown']) pitch = Math.max(pitch-0.02,-1.2);
+  if(pad){
+    yaw -= pad.axes[0]*0.05;
+    pitch = Math.max(-1.2, Math.min(1.2, pitch - pad.axes[1]*0.03));
+    if(pad.buttons[0]&&pad.buttons[0].pressed && target) speed = Math.max(speed, 2000*warp);
+  }
+  ship.rotation.y = yaw;
+  ship.rotation.x = pitch;
+  if(target){
+    const dir = new THREE.Vector3(Math.sin(yaw)*Math.cos(pitch), -Math.sin(pitch), Math.cos(yaw)*Math.cos(pitch));
+    speed = Math.min(speed + 800*warp*dt, 50000*warp);
+    ship.position.addScaledVector(dir, speed*dt*0.01);
+    const d = ship.position.distanceTo(new THREE.Vector3(Math.sin(target.ra)*1e6, Math.sin(target.dec*Math.PI/180)*1e6, Math.cos(target.ra)*1e6));
+    document.getElementById('dist').textContent = (d/1e6).toFixed(1)+' M km';
+  }
+  document.getElementById('vel').textContent = Math.round(speed);
+  document.getElementById('alt').textContent = Math.round(ship.position.length());
+  const op = target && speed>1000 ? Math.min(1,(speed-1000)/20000) : 0;
+  streaks.material.opacity = op;
+  if(op>0){
+    const arr = streakGeo.attributes.position.array;
+    for(let i=0;i<arr.length;i+=3){
+      arr[i] = (Math.random()-0.5)*2000; arr[i+1]=(Math.random()-0.5)*2000; arr[i+2]=-500-Math.random()*3000;
+    }
+    streakGeo.attributes.position.needsUpdate = true;
+  }
+  if(hrvOn){ hrvT+=dt; const s = 1+0.08*Math.sin(hrvT*2.2)+0.04*Math.sin(hrvT*5.7); document.getElementById('hrvRing').style.transform='scale('+s+')'; }
+  renderer.render(scene, camera);
+}
+animate(performance.now());
+setTarget('saturn);
+</script>
+</body>
+</html>
